@@ -1,5 +1,6 @@
 //! Core library for Space Penguin: onboard memory configuration for Flydigi controllers.
 
+pub mod diag;
 pub mod error;
 pub mod model;
 pub mod profile;
