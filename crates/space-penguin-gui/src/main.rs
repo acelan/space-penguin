@@ -1,3 +1,4 @@
+mod input_monitor;
 mod jobs;
 mod picker;
 mod screen_tab;
@@ -8,6 +9,7 @@ use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver};
 
 use eframe::egui::{self, Color32, Margin, Rounding, Stroke, Vec2};
+use space_penguin_core::diag;
 use space_penguin_core::model::{
     ButtonAction, ButtonMapping, CircularityMode, ConnectionMode, ControllerCapabilities,
     ControllerModel, DeviceInfo, ForceFeedback, GyroActivation, GyroOutputMode, LedMode,
@@ -137,19 +139,29 @@ struct SpacePenguinApp {
     update_rx: Option<Receiver<UpdateMsg>>,
     update_banner_dismissed: bool,
     show_update_modal: bool,
+    show_debug_log: bool,
+    debug_auto_scroll: bool,
+    monitor_buttons: bool,
+    input_monitor: Option<input_monitor::InputMonitor>,
 }
 
 impl SpacePenguinApp {
-    fn new(cc: &eframe::CreationContext<'_>) -> Self {
+    fn new(cc: &eframe::CreationContext<'_>, cli: &CliArgs) -> Self {
         theme::apply_theme(&cc.egui_ctx);
 
-        let args: Vec<String> = std::env::args().collect();
-        let initial_tab = args
-            .iter()
-            .position(|a| a == "--tab")
-            .and_then(|i| args.get(i + 1))
-            .and_then(|name| Tab::from_arg(name))
+        let initial_tab = cli
+            .tab
+            .as_deref()
+            .and_then(Tab::from_arg)
             .unwrap_or(Tab::Overview);
+        let debug_enabled = diag::is_enabled();
+        let show_debug_log = cli.verbose || debug_enabled;
+        diag::log("gui", || {
+            format!(
+                "starting spacepenguin-gui v{CURRENT_VERSION} (verbose={debug_enabled}, tab={initial_tab:?}, file={:?})",
+                cli.file
+            )
+        });
 
         let default_profile = Profile::default();
         let mut app = Self {
@@ -177,15 +189,28 @@ impl SpacePenguinApp {
             update_rx: None,
             update_banner_dismissed: false,
             show_update_modal: false,
+            show_debug_log,
+            debug_auto_scroll: true,
+            monitor_buttons: show_debug_log,
+            input_monitor: None,
         };
 
-        if let Some(file) = find_positional_file(&args) {
-            app.open_file(&file, &cc.egui_ctx);
+        app.sync_input_monitor(&cc.egui_ctx);
+        if let Some(file) = &cli.file {
+            app.open_file(file, &cc.egui_ctx);
         }
 
         app.start_job(Job::Connect, "Connecting to controller…", &cc.egui_ctx);
         app.start_update_check(cc.egui_ctx.clone());
         app
+    }
+
+    fn sync_input_monitor(&mut self, ctx: &egui::Context) {
+        if self.monitor_buttons && self.input_monitor.is_none() {
+            self.input_monitor = Some(input_monitor::InputMonitor::start(ctx.clone()));
+        } else if !self.monitor_buttons {
+            self.input_monitor = None;
+        }
     }
 
     fn connected(&self) -> bool {
@@ -207,14 +232,24 @@ impl SpacePenguinApp {
     }
 
     fn set_status(&mut self, msg: impl Into<String>, is_error: bool) {
-        self.status = msg.into();
+        let msg = msg.into();
+        diag::log("gui", || {
+            if is_error {
+                format!("status [ERROR]: {msg}")
+            } else {
+                format!("status: {msg}")
+            }
+        });
+        self.status = msg;
         self.status_is_error = is_error;
     }
 
     fn start_job(&mut self, job: Job, label: &str, ctx: &egui::Context) {
         if self.running.is_some() {
+            diag::log("gui", || format!("ignored job '{label}' because another job is running"));
             return;
         }
+        diag::log("gui", || format!("queueing job: {label}"));
         let transport = self.transport.take();
         self.running = Some(jobs::spawn(job, transport, label.to_string(), ctx.clone()));
     }
@@ -321,8 +356,16 @@ impl SpacePenguinApp {
     }
 
     fn load_decoded_blob(&mut self, slot: Slot, blob: RawFlashBlob) -> bool {
+        let cfg_len = blob.bytes.len();
+        let led_len = blob.led_bytes.as_ref().map_or(0, Vec::len);
         match FlydigiCodec.decode_profile(&blob) {
             Ok(decoded) => {
+                diag::log("gui", || {
+                    format!(
+                        "decoded {slot}: name='{}' cfg={cfg_len}B led={led_len}B",
+                        decoded.name
+                    )
+                });
                 self.target_slot = slot;
                 self.cached_base = Some(blob);
                 self.profile = decoded.clone();
@@ -330,6 +373,9 @@ impl SpacePenguinApp {
                 true
             }
             Err(e) => {
+                diag::log("gui", || {
+                    format!("decode failed on {slot} (cfg={cfg_len}B led={led_len}B): {e}")
+                });
                 self.set_status(format!("Decode error on {slot}: {e}"), true);
                 false
             }
@@ -337,6 +383,7 @@ impl SpacePenguinApp {
     }
 
     fn use_mock(&mut self, model: ControllerModel) {
+        diag::log("gui", || format!("switching to MockTransport ({model:?})"));
         let mut mock = MockTransport::for_model(model);
         let info = mock.device_info().expect("mock device info");
         self.caps = info.capabilities();
@@ -360,6 +407,7 @@ impl SpacePenguinApp {
     }
 
     fn open_file(&mut self, path: &Path, ctx: &egui::Context) {
+        diag::log("gui", || format!("open_file: {}", path.display()));
         let ext = path
             .extension()
             .and_then(|s| s.to_str())
@@ -766,6 +814,53 @@ impl eframe::App for SpacePenguinApp {
                         );
                     }
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        let log_count = diag::len();
+                        let debug_label = if log_count > 0 {
+                            format!("Debug ({log_count})")
+                        } else {
+                            "Debug".to_string()
+                        };
+                        let debug_active = self.show_debug_log || diag::is_enabled();
+                        let debug_btn = ui.add(
+                            egui::Button::new(
+                                egui::RichText::new(debug_label)
+                                    .size(11.5)
+                                    .color(if debug_active {
+                                        theme::ACCENT
+                                    } else {
+                                        theme::TEXT_MUTED
+                                    }),
+                            )
+                            .fill(if self.show_debug_log {
+                                theme::BG_ELEVATED
+                            } else {
+                                Color32::TRANSPARENT
+                            })
+                            .stroke(if debug_active {
+                                Stroke::new(1.0_f32, theme::ACCENT)
+                            } else {
+                                Stroke::new(1.0_f32, theme::BORDER_SUBTLE)
+                            })
+                            .small(),
+                        );
+                        if debug_btn
+                            .on_hover_text("Toggle the verbose debug log drawer")
+                            .clicked()
+                        {
+                            self.show_debug_log = !self.show_debug_log;
+                            if self.show_debug_log {
+                                if !diag::is_enabled() {
+                                    diag::set_enabled(true);
+                                    diag::log("gui", || {
+                                        "Verbose debug logging enabled from GUI".to_string()
+                                    });
+                                }
+                                if !self.monitor_buttons {
+                                    self.monitor_buttons = true;
+                                    self.sync_input_monitor(ctx);
+                                }
+                            }
+                        }
                         if ui
                             .add_enabled(!busy, egui::Button::new("Use Mock").small())
                             .clicked()
@@ -781,6 +876,11 @@ impl eframe::App for SpacePenguinApp {
                     });
                 });
             });
+
+        // Collapsible / Resizable Debug Log Drawer
+        if self.show_debug_log {
+            self.render_debug_log_panel(ctx);
+        }
 
         // Left Navigation Sidebar
         egui::SidePanel::left("nav_panel")
@@ -956,6 +1056,164 @@ impl eframe::App for SpacePenguinApp {
 }
 
 impl SpacePenguinApp {
+    fn render_debug_log_panel(&mut self, ctx: &egui::Context) {
+        let entries = diag::entries();
+        let mut capture = diag::is_enabled();
+        egui::TopBottomPanel::bottom("debug_log_panel")
+            .resizable(true)
+            .default_height(190.0)
+            .min_height(100.0)
+            .max_height(420.0)
+            .frame(
+                egui::Frame::none()
+                    .fill(theme::BG_PANEL)
+                    .stroke(Stroke::new(1.0_f32, theme::BORDER_SUBTLE))
+                    .inner_margin(Margin::symmetric(14.0, 8.0)),
+            )
+            .show(ctx, |ui| {
+                ui.horizontal(|ui| {
+                    ui.label(
+                        egui::RichText::new("Debug Log")
+                            .strong()
+                            .size(12.5)
+                            .color(theme::TEXT_PRIMARY),
+                    );
+                    theme::badge(
+                        ui,
+                        &format!("{}", entries.len()),
+                        if capture {
+                            theme::ACCENT
+                        } else {
+                            theme::TEXT_MUTED
+                        },
+                    );
+                    if ui
+                        .checkbox(&mut capture, "Verbose capture")
+                        .on_hover_text(
+                            "Capture USB/HID packets and internal events (also mirrored to stderr)",
+                        )
+                        .changed()
+                    {
+                        diag::set_enabled(capture);
+                        if capture {
+                            diag::log("gui", || {
+                                "Verbose debug logging enabled".to_string()
+                            });
+                        }
+                    }
+                    if ui
+                        .checkbox(&mut self.monitor_buttons, "Button events")
+                        .on_hover_text(
+                            "Log live PRESS/RELEASE gamepad button events with millisecond deltas",
+                        )
+                        .changed()
+                    {
+                        self.sync_input_monitor(ctx);
+                    }
+                    ui.checkbox(&mut self.debug_auto_scroll, "Auto-scroll");
+                    if let Some(mon) = &self.input_monitor {
+                        ui.label(
+                            egui::RichText::new(mon.status())
+                                .monospace()
+                                .size(11.0)
+                                .color(theme::TEXT_MUTED),
+                        );
+                    }
+
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if ui.small_button("Hide").clicked() {
+                            self.show_debug_log = false;
+                        }
+                        if ui.small_button("Clear").clicked() {
+                            diag::clear();
+                        }
+                        if ui
+                            .add_enabled(!entries.is_empty(), egui::Button::new("Copy").small())
+                            .clicked()
+                        {
+                            let text = entries
+                                .iter()
+                                .map(diag::LogEntry::format_line)
+                                .collect::<Vec<_>>()
+                                .join("\n");
+                            ctx.copy_text(text);
+                        }
+                    });
+                });
+                ui.add_space(4.0);
+                ui.separator();
+                egui::ScrollArea::both()
+                    .auto_shrink([false, false])
+                    .stick_to_bottom(self.debug_auto_scroll)
+                    .show(ui, |ui| {
+                        if entries.is_empty() {
+                            ui.label(
+                                egui::RichText::new(
+                                    "No diagnostic messages yet. Enable 'Verbose capture' and click 'Reconnect USB' or 'Read Slot'.",
+                                )
+                                .monospace()
+                                .size(11.5)
+                                .color(theme::TEXT_MUTED),
+                            );
+                        } else {
+                            for entry in &entries {
+                                let lower = entry.message.to_ascii_lowercase();
+                                let msg_color = if entry.target == "input" {
+                                    if entry.message.contains(" PRESS") {
+                                        theme::SUCCESS
+                                    } else if entry.message.contains(" RELEASE") {
+                                        theme::ACCENT
+                                    } else if lower.contains("no readable")
+                                        || lower.contains("disconnected")
+                                        || lower.contains("stopped")
+                                    {
+                                        theme::WARNING
+                                    } else {
+                                        theme::TEXT_MUTED
+                                    }
+                                } else if lower.contains("error")
+                                    || lower.contains("failed")
+                                    || lower.contains("timeout")
+                                    || lower.contains("timed out")
+                                    || lower.contains("missing")
+                                {
+                                    theme::DANGER
+                                } else if lower.contains("retry")
+                                    || lower.contains("unrecognized")
+                                    || lower.contains("warn")
+                                    || lower.contains("ignored")
+                                    || lower.contains("ignoring")
+                                {
+                                    theme::WARNING
+                                } else {
+                                    theme::TEXT_PRIMARY
+                                };
+                                ui.horizontal(|ui| {
+                                    ui.spacing_mut().item_spacing.x = 6.0;
+                                    ui.label(
+                                        egui::RichText::new(format!(
+                                            "[+{}.{:03}s] [{}]",
+                                            entry.elapsed_ms / 1000,
+                                            entry.elapsed_ms % 1000,
+                                            entry.target
+                                        ))
+                                        .monospace()
+                                        .size(11.0)
+                                        .color(theme::TEXT_MUTED),
+                                    );
+                                    ui.label(
+                                        egui::RichText::new(&entry.message)
+                                            .monospace()
+                                            .size(11.0)
+                                            .color(msg_color),
+                                    );
+                                });
+                            }
+                        }
+                    });
+            });
+    }
+
     fn render_update_modal(&mut self, ctx: &egui::Context) {
         let mut open = self.show_update_modal;
         egui::Window::new("Software Update")
@@ -2217,23 +2475,53 @@ impl SpacePenguinApp {
     }
 }
 
-fn find_positional_file(args: &[String]) -> Option<PathBuf> {
+#[derive(Debug, Default, PartialEq, Eq)]
+struct CliArgs {
+    help: bool,
+    verbose: bool,
+    tab: Option<String>,
+    file: Option<PathBuf>,
+}
+
+fn parse_cli_args(args: &[String]) -> CliArgs {
+    let mut out = CliArgs::default();
     let mut skip_next = false;
-    for arg in args.iter().skip(1) {
+    for (idx, arg) in args.iter().enumerate().skip(1) {
         if skip_next {
             skip_next = false;
             continue;
         }
-        if arg == "--tab" {
-            skip_next = true;
-            continue;
+        match arg.as_str() {
+            "-h" | "--help" => out.help = true,
+            "-v" | "--verbose" | "--debug" => out.verbose = true,
+            "--tab" => {
+                out.tab = args.get(idx + 1).cloned();
+                skip_next = true;
+            }
+            s if s.starts_with('-') => {}
+            s if out.file.is_none() => out.file = Some(PathBuf::from(s)),
+            _ => {}
         }
-        if arg.starts_with('-') {
-            continue;
-        }
-        return Some(PathBuf::from(arg));
     }
-    None
+    out
+}
+
+fn print_usage() {
+    println!(
+        "\
+Space Penguin GUI v{CURRENT_VERSION}
+
+Usage: spacepenguin-gui [OPTIONS] [PROFILE_FILE]
+
+Options:
+  -v, --verbose, --debug   Enable verbose debug logging (stderr + open Debug Log panel)
+      --tab <NAME>         Start on a specific tab (overview, buttons, sticks, triggers, macros, gyro, lighting, screen)
+  -h, --help               Print this help message and exit
+
+Environment:
+  SPACE_PENGUIN_DEBUG=1    Enable verbose debug logging at startup
+  SPACE_PENGUIN_VERBOSE=1  Same as SPACE_PENGUIN_DEBUG=1"
+    );
 }
 
 fn button_combo(
@@ -2454,6 +2742,15 @@ fn open_url(url: &str) -> std::io::Result<()> {
 }
 
 fn main() -> eframe::Result<()> {
+    let raw_args: Vec<String> = std::env::args().collect();
+    let cli = parse_cli_args(&raw_args);
+    if cli.help {
+        print_usage();
+        return Ok(());
+    }
+    if cli.verbose {
+        diag::set_enabled(true);
+    }
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_inner_size([1160.0, 760.0])
@@ -2463,6 +2760,54 @@ fn main() -> eframe::Result<()> {
     eframe::run_native(
         "Space Penguin — Configurator for Flydigi Controllers",
         options,
-        Box::new(|cc| Ok(Box::new(SpacePenguinApp::new(cc)))),
+        Box::new(move |cc| Ok(Box::new(SpacePenguinApp::new(cc, &cli)))),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn s(items: &[&str]) -> Vec<String> {
+        items.iter().map(|v| (*v).to_string()).collect()
+    }
+
+    #[test]
+    fn parses_gui_cli_flags_and_positional_file() {
+        assert_eq!(
+            parse_cli_args(&s(&["spacepenguin-gui"])),
+            CliArgs::default()
+        );
+        assert_eq!(
+            parse_cli_args(&s(&["spacepenguin-gui", "--help"])),
+            CliArgs {
+                help: true,
+                ..CliArgs::default()
+            }
+        );
+        assert_eq!(
+            parse_cli_args(&s(&["spacepenguin-gui", "-v", "--tab", "triggers", "p.toml"])),
+            CliArgs {
+                help: false,
+                verbose: true,
+                tab: Some("triggers".into()),
+                file: Some(PathBuf::from("p.toml")),
+            }
+        );
+        assert_eq!(
+            parse_cli_args(&s(&["spacepenguin-gui", "--debug"])),
+            CliArgs {
+                verbose: true,
+                ..CliArgs::default()
+            }
+        );
+        assert_eq!(
+            parse_cli_args(&s(&["spacepenguin-gui", "--verbose", "-h"])),
+            CliArgs {
+                help: true,
+                verbose: true,
+                ..CliArgs::default()
+            }
+        );
+    }
 }

@@ -1,7 +1,8 @@
 use std::collections::BTreeMap;
 use std::time::{Duration, Instant};
 
-use hidapi::{DeviceInfo as HidDeviceInfo, HidApi, HidDevice};
+use hidapi::HidApi;
+use hidapi::HidDevice;
 
 #[cfg(target_os = "linux")]
 use super::xinput::XInputSession;
@@ -10,12 +11,12 @@ use crate::model::{ConnectionMode, ControllerModel, DeviceInfo, Slot};
 use crate::protocol::frame::{self, dinput};
 use crate::protocol::{
     Apex4Settings,
-    CHUNK_DATA_LEN, DINPUT_VENDOR_INTERFACE_INDEX, GlobalSettings, NEW_LED_LEN, NEW_LED_PACKAGES,
-    PID_XINPUT, RESPONSE_LEN, RawFlashBlob, V31_CONFIG_READ_LEN, V31_CONFIG_WRITE_LEN,
-    V31_READ_PACKAGES, V31_WRITE_PACKAGES, VID_XINPUT, is_apex4_device_id,
+    CHUNK_DATA_LEN, DINPUT_RESP_REPORT_ID, DINPUT_VENDOR_INTERFACE_INDEX, GlobalSettings,
+    NEW_LED_LEN, NEW_LED_PACKAGES, PID_XINPUT, RESPONSE_LEN, RawFlashBlob, V31_CONFIG_READ_LEN,
+    V31_CONFIG_WRITE_LEN, V31_READ_PACKAGES, V31_WRITE_PACKAGES, VID_XINPUT, is_apex4_device_id,
     is_direwolf4_device_id, is_dinput_vid_pid, is_vader4_device_id,
 };
-use crate::{Error, Result};
+use crate::{diag, Error, Result};
 
 const READ_TIMEOUT_MS: i32 = 100;
 const QUERY_TIMEOUT: Duration = Duration::from_millis(1200);
@@ -37,14 +38,42 @@ impl WiredUsbTransport {
     /// Discovers and opens a supported Flydigi controller (DInput HID `MI_02`, or Linux XInput/dongle libusb).
     pub fn open() -> Result<Self> {
         let api = HidApi::new().map_err(|e| Error::Transport(e.to_string()))?;
-        let candidate = api
-            .device_list()
-            .find_map(|d| classify_candidate(d).map(|mode| (d, mode)));
+        let candidate = api.device_list().find_map(|d| {
+            let vid = d.vendor_id();
+            let pid = d.product_id();
+            let iface = d.interface_number();
+            let path = d.path().to_string_lossy();
+            let mode = classify_device_fields(vid, pid, iface, &path);
+            if is_dinput_vid_pid(vid, pid) || (vid == VID_XINPUT && pid == PID_XINPUT) {
+                let reason = match mode {
+                    Some(m) => format!("selected ({m})"),
+                    None if vid == VID_XINPUT && pid == PID_XINPUT => {
+                        "skipped HID (XInput uses libusb)".to_string()
+                    }
+                    None if iface != DINPUT_VENDOR_INTERFACE_INDEX => {
+                        format!("skipped (iface {iface} != {DINPUT_VENDOR_INTERFACE_INDEX})")
+                    }
+                    None => "skipped (col02 collection)".to_string(),
+                };
+                diag::log("usb", || {
+                    format!("HID {vid:04x}:{pid:04x} iface={iface} path={path}: {reason}")
+                });
+            }
+            mode.map(|m| (d, m))
+        });
 
         if let Some((hid_info, mode)) = candidate {
             let device = hid_info
                 .open_device(&api)
                 .map_err(|e| Error::Transport(e.to_string()))?;
+            diag::log("usb", || {
+                format!(
+                    "opened DInput HID {:04x}:{:04x} iface={}",
+                    hid_info.vendor_id(),
+                    hid_info.product_id(),
+                    hid_info.interface_number()
+                )
+            });
             let mut dinput = DInputHidTransport {
                 device,
                 info: DeviceInfo {
@@ -68,12 +97,20 @@ impl WiredUsbTransport {
         #[cfg(target_os = "linux")]
         match super::xinput::RusbXInputPipe::open() {
             Ok((pipe, serial)) => {
+                diag::log("usb", || {
+                    format!("selected XInput libusb backend (serial={serial:?})")
+                });
                 return Ok(Self {
                     backend: WiredUsbBackend::XInput(Box::new(XInputSession::new(pipe, serial))),
                 });
             }
-            Err(Error::DeviceNotFound) => {}
-            Err(err) => return Err(err),
+            Err(Error::DeviceNotFound) => {
+                diag::log("usb", || "no matching XInput libusb device found".to_string());
+            }
+            Err(err) => {
+                diag::log("usb", || format!("XInput libusb open error: {err}"));
+                return Err(err);
+            }
         }
 
         if has_xinput_controller(&api) {
@@ -203,44 +240,56 @@ struct DInputHidTransport {
 impl DInputHidTransport {
 
     fn query_device_metadata(&mut self) {
-        if self.send_safe(&dinput::cmd_gamepad_info()).is_ok() {
-            let deadline = Instant::now() + QUERY_TIMEOUT;
-            while Instant::now() < deadline {
-                if let Ok(Some(resp)) = self.read_dinput_packet() {
-                    if let dinput::DInputResponse::GamePadInfo {
-                        device_id,
-                        active_slot_idx,
-                        firmware_version,
-                        ..
-                    } = resp
-                    {
-                        self.info.firmware_version = firmware_version;
-                        if is_apex4_device_id(device_id) {
-                            self.info.controller_model = ControllerModel::Apex4;
-                            self.info.model = format!("Flydigi Apex 4 (DeviceId {device_id})");
-                        } else if is_direwolf4_device_id(device_id) {
-                            self.info.controller_model = ControllerModel::Direwolf4;
-                            self.info.model = format!("Flydigi Direwolf 4 (DeviceId {device_id})");
-                        } else if is_vader4_device_id(device_id) {
-                            self.info.controller_model = ControllerModel::Vader4Pro;
-                        } else {
-                            self.info.controller_model = ControllerModel::Unknown;
-                            self.info.model =
-                                format!("Flydigi Controller (DeviceId {device_id})");
-                        }
-                        if let Ok(slot) = Slot::try_from(active_slot_idx.saturating_add(1)) {
-                            self.info.active_slot = slot;
-                            self.last_written_slot = slot;
-                        }
-                        break;
+        if let Err(err) = self.send_safe(&dinput::cmd_gamepad_info()) {
+            diag::log("dinput", || format!("failed sending GamePadInfo query: {err}"));
+            return;
+        }
+        let deadline = Instant::now() + QUERY_TIMEOUT;
+        while Instant::now() < deadline {
+            if let Ok(Some(resp)) = self.read_dinput_packet() {
+                if let dinput::DInputResponse::GamePadInfo {
+                    device_id,
+                    active_slot_idx,
+                    firmware_version,
+                    battery,
+                    ..
+                } = resp
+                {
+                    self.info.firmware_version = firmware_version;
+                    if is_apex4_device_id(device_id) {
+                        self.info.controller_model = ControllerModel::Apex4;
+                        self.info.model = format!("Flydigi Apex 4 (DeviceId {device_id})");
+                    } else if is_direwolf4_device_id(device_id) {
+                        self.info.controller_model = ControllerModel::Direwolf4;
+                        self.info.model = format!("Flydigi Direwolf 4 (DeviceId {device_id})");
+                    } else if is_vader4_device_id(device_id) {
+                        self.info.controller_model = ControllerModel::Vader4Pro;
+                    } else {
+                        self.info.controller_model = ControllerModel::Unknown;
+                        self.info.model = format!("Flydigi Controller (DeviceId {device_id})");
                     }
+                    if let Ok(slot) = Slot::try_from(active_slot_idx.saturating_add(1)) {
+                        self.info.active_slot = slot;
+                        self.last_written_slot = slot;
+                    }
+                    diag::log("dinput", || {
+                        format!(
+                            "GamePadInfo: device_id={device_id} model='{}' fw={} slot={} battery={battery}",
+                            self.info.model, self.info.firmware_version, self.info.active_slot
+                        )
+                    });
+                    return;
                 }
             }
         }
+        diag::log("dinput", || "timed out waiting for GamePadInfo".to_string());
     }
 
     fn send_safe(&self, packet: &[u8]) -> Result<()> {
         frame::validate_safe_command(packet)?;
+        diag::log("dinput", || {
+            format!("TX ({}B): {}", packet.len(), diag::format_hex(packet))
+        });
         let written = self
             .device
             .write(packet)
@@ -251,7 +300,9 @@ impl DInputHidTransport {
         Ok(())
     }
 
-    fn read_dinput_packet(&self) -> Result<Option<dinput::DInputResponse>> {
+    fn read_dinput_packet_raw(
+        &self,
+    ) -> Result<Option<([u8; RESPONSE_LEN], Option<dinput::DInputResponse>)>> {
         let mut buf = [0u8; RESPONSE_LEN];
         let n = self
             .device
@@ -260,21 +311,80 @@ impl DInputHidTransport {
         if n < RESPONSE_LEN {
             return Ok(None);
         }
-        Ok(dinput::parse_response(&buf))
+        let parsed = dinput::parse_response(&buf);
+        if parsed.is_none() && (buf[0] != DINPUT_RESP_REPORT_ID || buf[1] != 0xFE) {
+            diag::log("dinput", || {
+                format!(
+                    "unrecognized RX (b0=0x{:02x} b3={} b4={} b15={}): {}",
+                    buf[0],
+                    buf[3],
+                    buf[4],
+                    buf[15],
+                    diag::format_hex(&buf[..16])
+                )
+            });
+        }
+        Ok(Some((buf, parsed)))
     }
 
-    fn await_ack<F>(&self, timeout: Duration, mut pred: F) -> Result<()>
+    fn read_dinput_packet(&self) -> Result<Option<dinput::DInputResponse>> {
+        Ok(self.read_dinput_packet_raw()?.and_then(|(_, r)| r))
+    }
+
+    fn await_ack<F>(
+        &self,
+        label: &str,
+        timeout: Duration,
+        log_match: bool,
+        mut pred: F,
+    ) -> Result<()>
     where
         F: FnMut(&dinput::DInputResponse) -> bool,
     {
-        let deadline = Instant::now() + timeout;
+        let started = Instant::now();
+        let deadline = started + timeout;
+        let mut vendor_pkts = 0usize;
+        let mut idle_pkts = 0usize;
+        let mut last_ignored_head: Option<[u8; 16]> = None;
         while Instant::now() < deadline {
-            if let Some(resp) = self.read_dinput_packet()? {
-                if pred(&resp) {
-                    return Ok(());
+            if let Some((buf, parsed)) = self.read_dinput_packet_raw()? {
+                if buf[0] == DINPUT_RESP_REPORT_ID && buf[1] == 0xFE {
+                    idle_pkts += 1;
+                } else {
+                    vendor_pkts += 1;
+                }
+                if let Some(resp) = parsed {
+                    if pred(&resp) {
+                        if log_match {
+                            diag::log("dinput", || {
+                                format!(
+                                    "RX ack ({label}): {resp:?} raw={}",
+                                    diag::format_hex(&buf[..16])
+                                )
+                            });
+                        }
+                        return Ok(());
+                    }
+                    let mut head = [0u8; 16];
+                    head.copy_from_slice(&buf[..16]);
+                    if last_ignored_head != Some(head) {
+                        last_ignored_head = Some(head);
+                        diag::log("dinput", || {
+                            format!(
+                                "RX non-matching ({label}): {resp:?} raw={}",
+                                diag::format_hex(&head)
+                            )
+                        });
+                    }
                 }
             }
         }
+        let elapsed_ms = started.elapsed().as_millis();
+        diag::log("dinput", || {
+            format!(
+                "await_ack({label}) timed out after {elapsed_ms}ms (vendor_pkts={vendor_pkts}, idle_pkts={idle_pkts})"
+            )
+        });
         Err(Error::Transport(
             "timed out waiting for controller acknowledgment".into(),
         ))
@@ -284,14 +394,25 @@ impl DInputHidTransport {
     where
         P: FnMut(&dinput::DInputResponse) -> bool,
     {
-        for _retry in 0..3 {
+        let attempt_label = format!("{label} chunk {pkg_idx}");
+        for retry in 0..3 {
             self.send_safe(packet)?;
-            if self.await_ack(CHUNK_ACK_TIMEOUT, &mut is_ack).is_ok() {
+            let log_match = pkg_idx == 0 || retry > 0;
+            if self
+                .await_ack(&attempt_label, CHUNK_ACK_TIMEOUT, log_match, &mut is_ack)
+                .is_ok()
+            {
+                if retry > 0 {
+                    diag::log("dinput", || {
+                        format!("{attempt_label} acked after {retry} retry(s)")
+                    });
+                }
                 return Ok(());
             }
         }
+        diag::log("dinput", || format!("{attempt_label} NOT acked after 3 attempts"));
         Err(Error::Transport(format!(
-            "failed writing {label} chunk {pkg_idx}"
+            "failed writing {attempt_label}"
         )))
     }
 }
@@ -300,16 +421,6 @@ fn has_xinput_controller(api: &HidApi) -> bool {
     api.device_list().any(|d| {
         d.vendor_id() == VID_XINPUT && d.product_id() == PID_XINPUT
     })
-}
-
-fn classify_candidate(dev: &HidDeviceInfo) -> Option<ConnectionMode> {
-    let path = dev.path().to_string_lossy();
-    classify_device_fields(
-        dev.vendor_id(),
-        dev.product_id(),
-        dev.interface_number(),
-        &path,
-    )
 }
 
 /// Pure device classification helper used by HID enumeration and unit tests.
@@ -335,6 +446,7 @@ impl ControllerTransport for DInputHidTransport {
 
     fn read_raw_slot(&mut self, slot: Slot) -> Result<RawFlashBlob> {
         let slot_idx = slot.as_u8() - 1;
+        let started = Instant::now();
         self.send_safe(&dinput::cmd_read_config(slot_idx))?;
 
         let mut cfg_chunks: BTreeMap<u8, [u8; CHUNK_DATA_LEN]> = BTreeMap::new();
@@ -355,12 +467,32 @@ impl ControllerTransport for DInputHidTransport {
                 break;
             }
         }
+        let cfg_elapsed = started.elapsed().as_millis();
+        if cfg_chunks.len() < V31_READ_PACKAGES {
+            let missing: Vec<usize> = (0..V31_READ_PACKAGES)
+                .filter(|i| !cfg_chunks.contains_key(&(*i as u8)))
+                .collect();
+            diag::log("dinput", || {
+                format!(
+                    "{slot} config chunks: {}/{V31_READ_PACKAGES} in {cfg_elapsed}ms (missing={missing:?})",
+                    cfg_chunks.len()
+                )
+            });
+        } else {
+            diag::log("dinput", || {
+                format!(
+                    "{slot} config chunks: {}/{V31_READ_PACKAGES} in {cfg_elapsed}ms",
+                    cfg_chunks.len()
+                )
+            });
+        }
         let config_bytes = reassemble_chunks(&cfg_chunks, V31_WRITE_PACKAGES, "config")?;
 
         if !self.info.capabilities().has_rgb_lighting {
             return Ok(RawFlashBlob::new(config_bytes));
         }
 
+        let led_started = Instant::now();
         self.send_safe(&dinput::cmd_read_led(slot_idx))?;
         let mut led_chunks: BTreeMap<u8, [u8; CHUNK_DATA_LEN]> = BTreeMap::new();
         let led_deadline = Instant::now() + TRANSFER_TIMEOUT;
@@ -374,11 +506,33 @@ impl ControllerTransport for DInputHidTransport {
                 }
             }
         }
+        let led_elapsed = led_started.elapsed().as_millis();
+        if led_chunks.len() < NEW_LED_PACKAGES {
+            let missing: Vec<usize> = (0..NEW_LED_PACKAGES)
+                .filter(|i| !led_chunks.contains_key(&(*i as u8)))
+                .collect();
+            diag::log("dinput", || {
+                format!(
+                    "{slot} LED chunks: {}/{NEW_LED_PACKAGES} in {led_elapsed}ms (missing={missing:?})",
+                    led_chunks.len()
+                )
+            });
+        } else {
+            diag::log("dinput", || {
+                format!(
+                    "{slot} LED chunks: {}/{NEW_LED_PACKAGES} in {led_elapsed}ms",
+                    led_chunks.len()
+                )
+            });
+        }
 
         if led_chunks.len() >= NEW_LED_PACKAGES {
             let led_bytes = reassemble_chunks(&led_chunks, NEW_LED_PACKAGES, "LED")?;
             Ok(RawFlashBlob::with_led(config_bytes, led_bytes))
         } else {
+            diag::log("dinput", || {
+                format!("{slot} returned incomplete LED block; continuing without LED")
+            });
             Ok(RawFlashBlob::new(config_bytes))
         }
     }
@@ -398,8 +552,11 @@ impl ControllerTransport for DInputHidTransport {
         };
         let pkg_count = (write_len / CHUNK_DATA_LEN) as u8;
         let slot_idx = slot.as_u8() - 1;
+        diag::log("dinput", || {
+            format!("write_raw_slot({slot}): start config write ({pkg_count} chunks)")
+        });
         self.send_safe(&dinput::cmd_start_write_config(pkg_count, slot_idx))?;
-        self.await_ack(QUERY_TIMEOUT, |r| {
+        self.await_ack("start config write", QUERY_TIMEOUT, true, |r| {
             matches!(r, dinput::DInputResponse::StartWriteConfigAck)
         })?;
 
@@ -422,11 +579,14 @@ impl ControllerTransport for DInputHidTransport {
         if self.info.capabilities().has_rgb_lighting {
             if let Some(led) = &blob.led_bytes {
                 if led.len() == NEW_LED_LEN {
+                    diag::log("dinput", || {
+                        format!("write_raw_slot({slot}): start LED write ({NEW_LED_PACKAGES} chunks)")
+                    });
                     self.send_safe(&dinput::cmd_start_write_led(
                         slot_idx,
                         NEW_LED_PACKAGES as u8,
                     ))?;
-                    self.await_ack(QUERY_TIMEOUT, |r| {
+                    self.await_ack("start LED write", QUERY_TIMEOUT, true, |r| {
                         matches!(r, dinput::DInputResponse::StartWriteLedAck)
                     })?;
 
@@ -444,42 +604,87 @@ impl ControllerTransport for DInputHidTransport {
             }
         }
 
+        diag::log("dinput", || format!("write_raw_slot({slot}): complete"));
         self.last_written_slot = slot;
         Ok(())
     }
 
     fn save_flash(&mut self) -> Result<()> {
         let slot_idx = self.last_written_slot.as_u8() - 1;
+        diag::log("dinput", || {
+            format!("save_flash: reading random ID for slot index {slot_idx}")
+        });
         self.send_safe(&dinput::cmd_read_random_info(slot_idx))?;
 
         let mut rand_id: Option<u16> = None;
         let deadline = Instant::now() + QUERY_TIMEOUT;
+        let mut last_ignored_head: Option<[u8; 16]> = None;
         while Instant::now() < deadline {
-            if let Some(dinput::DInputResponse::ReadRandomAck { rand_id: r, .. }) =
-                self.read_dinput_packet()?
-            {
-                rand_id = Some(r);
-                break;
+            if let Some((buf, Some(resp))) = self.read_dinput_packet_raw()? {
+                if let dinput::DInputResponse::ReadRandomAck { rand_id: r, .. } = resp {
+                    diag::log("dinput", || {
+                        format!(
+                            "RX ack (read random ID): {resp:?} raw={}",
+                            diag::format_hex(&buf[..16])
+                        )
+                    });
+                    rand_id = Some(r);
+                    break;
+                }
+                let mut head = [0u8; 16];
+                head.copy_from_slice(&buf[..16]);
+                if last_ignored_head != Some(head) {
+                    last_ignored_head = Some(head);
+                    diag::log("dinput", || {
+                        format!(
+                            "RX non-matching (read random ID): {resp:?} raw={}",
+                            diag::format_hex(&head)
+                        )
+                    });
+                }
             }
         }
         let current_rand = rand_id.ok_or_else(|| {
+            diag::log("dinput", || "save_flash: timed out reading random ID".to_string());
             Error::Transport("timed out reading config random ID before flash save".into())
         })?;
         let next_rand = current_rand.wrapping_add(1).max(1);
+        diag::log("dinput", || {
+            format!("save_flash: committing rand_id=0x{current_rand:04x} -> 0x{next_rand:04x}")
+        });
 
         self.send_safe(&dinput::cmd_save_flash_config(next_rand))?;
         let save_deadline = Instant::now() + QUERY_TIMEOUT;
+        let mut last_ignored_head: Option<[u8; 16]> = None;
         while Instant::now() < save_deadline {
-            if let Some(dinput::DInputResponse::SaveFlashAck { ok }) =
-                self.read_dinput_packet()?
-            {
-                return if ok {
-                    Ok(())
-                } else {
-                    Err(Error::Transport("controller rejected flash save commit".into()))
-                };
+            if let Some((buf, Some(resp))) = self.read_dinput_packet_raw()? {
+                if let dinput::DInputResponse::SaveFlashAck { ok } = resp {
+                    diag::log("dinput", || {
+                        format!(
+                            "RX ack (save flash): {resp:?} raw={}",
+                            diag::format_hex(&buf[..16])
+                        )
+                    });
+                    return if ok {
+                        Ok(())
+                    } else {
+                        Err(Error::Transport("controller rejected flash save commit".into()))
+                    };
+                }
+                let mut head = [0u8; 16];
+                head.copy_from_slice(&buf[..16]);
+                if last_ignored_head != Some(head) {
+                    last_ignored_head = Some(head);
+                    diag::log("dinput", || {
+                        format!(
+                            "RX non-matching (save flash): {resp:?} raw={}",
+                            diag::format_hex(&head)
+                        )
+                    });
+                }
             }
         }
+        diag::log("dinput", || "save_flash: timed out waiting for SaveFlashAck".to_string());
         Err(Error::Transport(
             "timed out waiting for flash save confirmation".into(),
         ))
@@ -487,12 +692,14 @@ impl ControllerTransport for DInputHidTransport {
 
     fn set_active_slot(&mut self, slot: Slot) -> Result<()> {
         let slot_idx = slot.as_u8() - 1;
+        diag::log("dinput", || format!("set_active_slot({slot})"));
         self.send_safe(&dinput::cmd_switch_config(slot_idx))?;
         let deadline = Instant::now() + QUERY_TIMEOUT;
         while Instant::now() < deadline {
             if let Some(dinput::DInputResponse::SwitchConfigAck { ok }) =
                 self.read_dinput_packet()?
             {
+                diag::log("dinput", || format!("set_active_slot({slot}): ack ok={ok}"));
                 return if ok {
                     self.info.active_slot = slot;
                     Ok(())
@@ -503,6 +710,7 @@ impl ControllerTransport for DInputHidTransport {
                 };
             }
         }
+        diag::log("dinput", || format!("set_active_slot({slot}): timed out"));
         Err(Error::Transport(format!(
             "timed out switching to {slot}"
         )))
@@ -515,14 +723,35 @@ impl ControllerTransport for DInputHidTransport {
             if let Some(dinput::DInputResponse::FuncSettings { raw }) =
                 self.read_dinput_packet()?
             {
-                return Ok(Some(GlobalSettings::from_bytes(&raw)));
+                let gs = GlobalSettings::from_bytes(&raw);
+                diag::log("dinput", || {
+                    format!(
+                        "FuncSettings raw=[{}] -> {}Hz {}bit sleep={}m",
+                        diag::format_hex(&raw),
+                        gs.polling_rate_hz,
+                        gs.stick_resolution_bits,
+                        gs.sleep_timeout_min
+                    )
+                });
+                return Ok(Some(gs));
             }
         }
+        diag::log("dinput", || "timed out reading FuncSettings".to_string());
         Ok(None)
     }
 
     fn write_global_settings(&mut self, settings: &GlobalSettings) -> Result<()> {
         let (rate_wire, res_wire) = encode_global_setting_codes(settings)?;
+        diag::log("dinput", || {
+            format!(
+                "write_global_settings: {}Hz {}bit sleep={}m sens={} round={}",
+                settings.polling_rate_hz,
+                settings.stick_resolution_bits,
+                settings.sleep_timeout_min,
+                settings.stick_center_sensitivity,
+                settings.round_type
+            )
+        });
 
         let cmds: Vec<[u8; 5]> = vec![
             dinput::cmd_set_func_config(7, u8::from(!settings.trigger_anti_jitter)),

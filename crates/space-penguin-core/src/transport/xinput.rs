@@ -11,22 +11,14 @@ use crate::protocol::{
     V31_READ_PACKAGES, V31_WRITE_PACKAGES, VID_XINPUT, is_apex4_device_id, is_apex4_xinput_serial,
     is_direwolf4_device_id, is_direwolf4_xinput_serial, is_vader4_device_id,
 };
-use crate::{Error, Result};
+use crate::{diag, Error, Result};
 
 const READ_TIMEOUT: Duration = Duration::from_millis(100);
 const QUERY_TIMEOUT: Duration = Duration::from_millis(1200);
 const QUERY_ATTEMPTS: usize = 3;
 
-/// Opt-in timing trace for transport debugging (`SPACE_PENGUIN_TRACE=1` or `VADER4_TRACE=1`).
 fn trace(msg: impl FnOnce() -> String) {
-    if std::env::var_os("SPACE_PENGUIN_TRACE").is_some()
-        || std::env::var_os("VADER4_TRACE").is_some()
-    {
-        eprintln!("[trace {:?}] {}", std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_millis() % 100_000)
-            .unwrap_or(0), msg());
-    }
+    diag::log("xinput", msg);
 }
 #[cfg(not(test))]
 const DONGLE_READY_TIMEOUT: Duration = Duration::from_secs(20);
@@ -121,6 +113,7 @@ impl<P: XInputPipe> XInputSession<P> {
             _ => None,
         });
         let Ok(Some((device_id, fw_major, fw_minor, wired, active_slot_idx))) = info else {
+            trace(|| "timed out waiting for GamePadInfo".to_string());
             return;
         };
         self.info.firmware_version = format!(
@@ -162,6 +155,12 @@ impl<P: XInputPipe> XInputSession<P> {
             self.info.active_slot = slot;
             self.last_written_slot = slot;
         }
+        trace(|| {
+            format!(
+                "GamePadInfo: device_id={device_id} model='{}' fw={} wired={wired} slot={}",
+                self.info.model, self.info.firmware_version, self.info.active_slot
+            )
+        });
     }
 
     /// Number of ten-byte config packages a full slot read returns, and the minimum accepted.
@@ -389,6 +388,7 @@ impl<P: XInputPipe> XInputSession<P> {
 
     fn read_raw_slot_inner(&mut self, slot: Slot) -> Result<RawFlashBlob> {
         let slot_idx = slot.as_u8() - 1;
+        let started = Instant::now();
         self.send_safe(&xinput::cmd_read_config(slot_idx))?;
 
         let (full_packages, min_packages) = self.config_read_packages();
@@ -415,12 +415,32 @@ impl<P: XInputPipe> XInputSession<P> {
                 break;
             }
         }
+        let cfg_elapsed = started.elapsed().as_millis();
+        if cfg_chunks.len() < full_packages {
+            let missing: Vec<usize> = (0..full_packages)
+                .filter(|i| !cfg_chunks.contains_key(&(*i as u8)))
+                .collect();
+            trace(|| {
+                format!(
+                    "{slot} config chunks: {}/{full_packages} in {cfg_elapsed}ms (missing={missing:?})",
+                    cfg_chunks.len()
+                )
+            });
+        } else {
+            trace(|| {
+                format!(
+                    "{slot} config chunks: {}/{full_packages} in {cfg_elapsed}ms",
+                    cfg_chunks.len()
+                )
+            });
+        }
         let config_bytes = reassemble_chunks(&cfg_chunks, min_packages, "config")?;
 
         if !self.info.capabilities().has_rgb_lighting {
             return Ok(RawFlashBlob::new(config_bytes));
         }
 
+        let led_started = Instant::now();
         self.send_safe(&xinput::cmd_read_led(slot_idx))?;
         let mut led_chunks: BTreeMap<u8, [u8; CHUNK_DATA_LEN]> = BTreeMap::new();
         let led_deadline = Instant::now() + TRANSFER_TIMEOUT;
@@ -434,6 +454,25 @@ impl<P: XInputPipe> XInputSession<P> {
                     break;
                 }
             }
+        }
+        let led_elapsed = led_started.elapsed().as_millis();
+        if led_chunks.len() < NEW_LED_PACKAGES {
+            let missing: Vec<usize> = (0..NEW_LED_PACKAGES)
+                .filter(|i| !led_chunks.contains_key(&(*i as u8)))
+                .collect();
+            trace(|| {
+                format!(
+                    "{slot} LED chunks: {}/{NEW_LED_PACKAGES} in {led_elapsed}ms (missing={missing:?})",
+                    led_chunks.len()
+                )
+            });
+        } else {
+            trace(|| {
+                format!(
+                    "{slot} LED chunks: {}/{NEW_LED_PACKAGES} in {led_elapsed}ms",
+                    led_chunks.len()
+                )
+            });
         }
 
         if led_chunks.len() >= NEW_LED_PACKAGES {
@@ -532,12 +571,25 @@ impl<P: XInputPipe> ControllerTransport for XInputSession<P> {
         // Through the dongle the layout is only known once the controller identified itself.
         self.check_known_model()?;
         let prev = self.active_slot_idx_before_transfer();
+        trace(|| format!("read_raw_slot({slot}) attempt 1/{QUERY_ATTEMPTS}"));
         let mut result = self.read_raw_slot_inner(slot);
-        for _ in 1..QUERY_ATTEMPTS {
+        for attempt in 1..QUERY_ATTEMPTS {
             if result.is_ok() {
                 break;
             }
+            if let Err(err) = &result {
+                trace(|| format!("read_raw_slot({slot}) attempt {attempt} failed: {err}"));
+            }
+            trace(|| {
+                format!(
+                    "read_raw_slot({slot}) attempt {}/{QUERY_ATTEMPTS}",
+                    attempt + 1
+                )
+            });
             result = self.read_raw_slot_inner(slot);
+        }
+        if let Err(err) = &result {
+            trace(|| format!("read_raw_slot({slot}) failed after {QUERY_ATTEMPTS} attempts: {err}"));
         }
         self.restore_active_slot(prev, slot)?;
         result
@@ -612,13 +664,20 @@ impl<P: XInputPipe> ControllerTransport for XInputSession<P> {
         })?;
         match status {
             Some(s) if s == self.switch_ok_status() => {
+                trace(|| format!("set_active_slot({slot}): ack status={s} (ok)"));
                 self.info.active_slot = slot;
                 Ok(())
             }
-            Some(_) => Err(Error::Transport(format!(
-                "controller rejected switching to {slot}"
-            ))),
-            None => Err(Error::Transport(format!("timed out switching to {slot}"))),
+            Some(s) => {
+                trace(|| format!("set_active_slot({slot}): rejected status={s}"));
+                Err(Error::Transport(format!(
+                    "controller rejected switching to {slot}"
+                )))
+            }
+            None => {
+                trace(|| format!("set_active_slot({slot}): timed out"));
+                Err(Error::Transport(format!("timed out switching to {slot}")))
+            }
         }
     }
 
@@ -732,6 +791,11 @@ impl<P: XInputPipe> ControllerTransport for XInputSession<P> {
             _ => None,
         })?;
         // The 2.4 GHz dongle does not relay the screen-settings query.
+        trace(|| {
+            format!(
+                "Apex4Settings: sleep={sleep_timeout_min}m quick_switch={quick_switch_config} status_bar={status_bar:?}"
+            )
+        });
         Ok(Some(Apex4Settings {
             sleep_timeout_min,
             quick_switch_config,
@@ -799,10 +863,21 @@ impl<P: XInputPipe> ControllerTransport for XInputSession<P> {
             // Apex 4 does not answer the XInput `80, 7` FuncSetConfig query.
             return Ok(None);
         }
-        self.request(&xinput::cmd_get_func_config(), |resp| match resp {
+        let result = self.request(&xinput::cmd_get_func_config(), |resp| match resp {
             xinput::XInputResponse::FuncSettings { raw } => Some(GlobalSettings::from_bytes(raw)),
             _ => None,
-        })
+        });
+        match &result {
+            Ok(Some(gs)) => trace(|| {
+                format!(
+                    "FuncSettings: {}Hz {}bit sleep={}m",
+                    gs.polling_rate_hz, gs.stick_resolution_bits, gs.sleep_timeout_min
+                )
+            }),
+            Ok(None) => trace(|| "timed out reading FuncSettings".to_string()),
+            Err(e) => trace(|| format!("error reading FuncSettings: {e}")),
+        }
+        result
     }
 
     fn write_global_settings(&mut self, settings: &GlobalSettings) -> Result<()> {
@@ -862,6 +937,7 @@ impl RusbXInputPipe {
             let handle = match dev.open() {
                 Ok(handle) => handle,
                 Err(e) => {
+                    trace(|| format!("USB {VID_XINPUT:04x}:{PID_XINPUT:04x} open failed: {e}"));
                     last_err = Some(Error::Transport(e.to_string()));
                     continue;
                 }
@@ -873,8 +949,14 @@ impl RusbXInputPipe {
                 .as_deref()
                 .is_some_and(is_supported_xinput_serial)
             {
+                trace(|| {
+                    format!("USB {VID_XINPUT:04x}:{PID_XINPUT:04x} skipped serial={serial:?}")
+                });
                 continue;
             }
+            trace(|| {
+                format!("USB {VID_XINPUT:04x}:{PID_XINPUT:04x} matched serial={serial:?}")
+            });
 
             let config = dev
                 .active_config_descriptor()
@@ -906,6 +988,9 @@ impl RusbXInputPipe {
             handle
                 .claim_interface(iface)
                 .map_err(|e| Error::Transport(e.to_string()))?;
+            trace(|| {
+                format!("claimed iface={iface} ep_in=0x{ep_in:02x} ep_out=0x{ep_out:02x}")
+            });
 
             return Ok((
                 Self {

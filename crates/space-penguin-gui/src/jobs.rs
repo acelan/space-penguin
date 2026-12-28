@@ -7,8 +7,10 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Receiver};
 use std::sync::Arc;
+use std::time::Instant;
 
 use eframe::egui;
+use space_penguin_core::diag;
 use space_penguin_core::model::{DeviceInfo, LiveTriggerEffect, Profile, Slot, TriggerSide};
 use space_penguin_core::protocol::codec::FlydigiCodec;
 use space_penguin_core::protocol::{Apex4Settings, GlobalSettings, RawFlashBlob};
@@ -95,8 +97,16 @@ pub fn spawn(job: Job, transport: Option<Transport>, label: String, ctx: egui::C
     let (tx, rx) = mpsc::channel();
     let progress = Arc::new(Progress::default());
     let worker_progress = Arc::clone(&progress);
+    let job_label = label.clone();
     std::thread::spawn(move || {
+        let started = Instant::now();
+        diag::log("jobs", || format!("start: {job_label}"));
         let (transport, result) = run(job, transport, &worker_progress);
+        let elapsed_ms = started.elapsed().as_millis();
+        match &result {
+            Ok(_) => diag::log("jobs", || format!("done: {job_label} ({elapsed_ms}ms)")),
+            Err(e) => diag::log("jobs", || format!("failed: {job_label} ({elapsed_ms}ms): {e}")),
+        }
         let _ = tx.send((transport, result));
         ctx.request_repaint();
     });
@@ -136,13 +146,31 @@ fn run(
 fn connect(t: &mut Transport) -> Result<Outcome> {
     let info = t.device_info()?;
     let caps = info.capabilities();
+    diag::log("jobs", || {
+        format!(
+            "connected: model='{}' mode={} fw={} vid:pid={:04x}:{:04x} active_slot={}",
+            info.model, info.mode, info.firmware_version, info.vid, info.pid, info.active_slot
+        )
+    });
     let apex = if caps.has_apex4_settings {
-        t.read_apex4_settings().ok().flatten()
+        match t.read_apex4_settings() {
+            Ok(v) => v,
+            Err(e) => {
+                diag::log("jobs", || format!("read_apex4_settings failed during connect: {e}"));
+                None
+            }
+        }
     } else {
         None
     };
     let global = if caps.has_func_global_settings {
-        t.read_global_settings().ok().flatten()
+        match t.read_global_settings() {
+            Ok(v) => v,
+            Err(e) => {
+                diag::log("jobs", || format!("read_global_settings failed during connect: {e}"));
+                None
+            }
+        }
     } else {
         None
     };

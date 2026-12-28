@@ -25,6 +25,9 @@ struct Cli {
     /// Each write is verified by reading it back; the cable is the safer choice.
     #[arg(long, global = true)]
     wireless: bool,
+    /// Enable verbose diagnostic logging to stderr
+    #[arg(short, long, global = true)]
+    verbose: bool,
 }
 
 #[derive(Subcommand)]
@@ -369,6 +372,9 @@ fn parse_slot(s: &str) -> std::result::Result<Slot, String> {
 
 fn main() -> ExitCode {
     let cli = Cli::parse();
+    if cli.verbose {
+        space_penguin_core::diag::set_enabled(true);
+    }
     match run(cli) {
         Ok(()) => ExitCode::SUCCESS,
         Err(err) => {
